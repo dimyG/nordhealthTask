@@ -184,7 +184,10 @@ def _evaluate_existing_record(
     :return: RecordResult describing already_existed, updated, stale_update, or conflict.
     :raises DatabaseError: If saving an updated record fails unexpectedly.
     """
-    # When business fields already match, advance timestamp if newer to preserve A->B->A monotonicity.
+    # When business fields already match, advance timestamp if newer to preserve A->B->A monotonicity
+    # The stored source_updated_at timestamp only ever moves forward in time. Assume operations in this order:
+    # t=100 email A, t=200 email A, t=150 email B. If t=200 didn't update the timestamp,
+    # t=150 would update the mail to B when A is the latest state.
     if fields_match:
         if incoming_ts > existing.source_updated_at:
             existing.source_updated_at = incoming_ts
