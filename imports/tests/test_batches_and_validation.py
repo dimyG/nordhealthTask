@@ -189,3 +189,381 @@ class ClinicAndInfrastructureTests(TestCase):
                     date_of_birth=None,
                     source_updated_at=sample_ts,
                 )
+
+
+class ClientBulkValidationTests(TestCase):
+    """Verify client bulk endpoint envelope handling, field validation, and partial batch success.
+
+    :return: None.
+    :raises AssertionError: If any validation or batch status assertion fails.
+    """
+
+    def setUp(self):
+        """Create a test clinic and DRF API client before each test.
+
+        :return: None.
+        :raises None: Standard test setup.
+        """
+        self.api_client = APIClient()
+        self.clinic = Clinic.objects.create(name="Kettu Vet Tampere")
+        self.bulk_url = f"/api/clinics/{self.clinic.id}/clients/bulk"
+
+    def test_bulk_clients_mixed_valid_and_invalid_batch(self):
+        """Ensure malformed items fail individually while valid items in the batch succeed.
+
+        :return: None.
+        :raises AssertionError: If per-record statuses, ordering, or summary counts mismatch.
+        """
+        # Build a mixed batch covering valid records, invalid fields, bad timestamps, and non-dicts.
+        payload = {
+            "records": [
+                {
+                    "source_id": "c-valid-1",
+                    "first_name": "Anna",
+                    "last_name": "Korhonen",
+                    "email": "anna@example.com",
+                    "source_updated_at": 1736500000,
+                },
+                {
+                    "source_id": "c-valid-2",
+                    "first_name": "Mikko",
+                    "last_name": "Virtanen",
+                    "source_updated_at": 1736500000,
+                },
+                {
+                    "source_id": "c-missing-first",
+                    "last_name": "Test",
+                    "source_updated_at": 1736500000,
+                },
+                {
+                    "source_id": "c-blank-last",
+                    "first_name": "Test",
+                    "last_name": "   ",
+                    "source_updated_at": 1736500000,
+                },
+                {
+                    "source_id": "c-bad-email",
+                    "first_name": "Test",
+                    "last_name": "User",
+                    "email": "not-an-email",
+                    "source_updated_at": 1736500000,
+                },
+                {
+                    "source_id": "c-bool-ts",
+                    "first_name": "Test",
+                    "last_name": "User",
+                    "source_updated_at": True,
+                },
+                {
+                    "source_id": "c-str-ts",
+                    "first_name": "Test",
+                    "last_name": "User",
+                    "source_updated_at": "1736500000",
+                },
+                {
+                    "source_id": "c-neg-ts",
+                    "first_name": "Test",
+                    "last_name": "User",
+                    "source_updated_at": -1,
+                },
+                {
+                    "source_id": "c-huge-ts",
+                    "first_name": "Test",
+                    "last_name": "User",
+                    "source_updated_at": 1e20,
+                },
+                {
+                    "source_id": "c-missing-ts",
+                    "first_name": "Test",
+                    "last_name": "User",
+                },
+                None,
+                "bad",
+                123,
+                ["x"],
+            ]
+        }
+
+        response = self.api_client.post(
+            self.bulk_url,
+            payload,
+            format="json",
+        )
+        self.assertEqual(
+            response.status_code,
+            200,
+        )
+        body = response.json()
+
+        # Verify summary totals match 2 valid and 12 invalid items.
+        self.assertEqual(
+            body["summary"],
+            {
+                "total": 14,
+                "created": 2,
+                "updated": 0,
+                "already_existed": 0,
+                "failed": 12,
+            },
+        )
+        results = body["results"]
+        self.assertEqual(
+            len(results),
+            14,
+        )
+
+        # Verify valid items succeeded with assigned DB IDs and no error object.
+        for idx in (0, 1):
+            self.assertEqual(
+                results[idx]["index"],
+                idx,
+            )
+            self.assertEqual(
+                results[idx]["status"],
+                "created",
+            )
+            self.assertIsInstance(
+                results[idx]["id"],
+                int,
+            )
+            self.assertNotIn(
+                "error",
+                results[idx],
+            )
+
+        # Verify every invalid record failed with validation_error and null ID.
+        for idx in range(2, 14):
+            self.assertEqual(
+                results[idx]["index"],
+                idx,
+            )
+            self.assertEqual(
+                results[idx]["status"],
+                "failed",
+            )
+            self.assertIsNone(results[idx]["id"])
+            self.assertEqual(
+                results[idx]["error"]["code"],
+                "validation_error",
+            )
+
+        # Non-dict records cannot supply a source_id.
+        for idx in range(10, 14):
+            self.assertIsNone(results[idx]["source_id"])
+
+        self.assertEqual(
+            Client.objects.count(),
+            2,
+        )
+
+    def test_bulk_clients_empty_batch_returns_200(self):
+        """Ensure an empty records list returns 200 OK with zeroed summary counts.
+
+        :return: None.
+        :raises AssertionError: If empty batch handling fails.
+        """
+        response = self.api_client.post(
+            self.bulk_url,
+            {"records": []},
+            format="json",
+        )
+        self.assertEqual(
+            response.status_code,
+            200,
+        )
+        self.assertEqual(
+            response.json(),
+            {
+                "summary": {
+                    "total": 0,
+                    "created": 0,
+                    "updated": 0,
+                    "already_existed": 0,
+                    "failed": 0,
+                },
+                "results": [],
+            },
+        )
+
+    def test_bulk_clients_envelope_and_routing_errors(self):
+        """Ensure malformed JSON, bad envelopes, missing clinics, and bad HTTP methods fail cleanly.
+
+        :return: None.
+        :raises AssertionError: If DRF error status codes do not match 400, 404, or 405.
+        """
+        # Malformed raw JSON must return 400.
+        bad_json_response = self.api_client.post(
+            self.bulk_url,
+            "{bad",
+            content_type="application/json",
+        )
+        self.assertEqual(
+            bad_json_response.status_code,
+            400,
+        )
+
+        # Non-dict roots and invalid records fields must return 400.
+        for bad_body in (
+            "[]",
+            "null",
+            '"abc"',
+            "{}",
+            '{"records": "nope"}',
+        ):
+            bad_env_response = self.api_client.post(
+                self.bulk_url,
+                bad_body,
+                content_type="application/json",
+            )
+            self.assertEqual(
+                bad_env_response.status_code,
+                400,
+            )
+
+        # Unknown clinic ID must return 404.
+        missing_clinic_response = self.api_client.post(
+            "/api/clinics/99999/clients/bulk",
+            {"records": []},
+            format="json",
+        )
+        self.assertEqual(
+            missing_clinic_response.status_code,
+            404,
+        )
+
+        # GET on a POST-only bulk route must return 405.
+        wrong_method_response = self.api_client.get(self.bulk_url)
+        self.assertEqual(
+            wrong_method_response.status_code,
+            405,
+        )
+
+    def test_bulk_clients_normalizes_whitespace_and_email(self):
+        """Ensure padded strings and mixed-case emails normalize consistently across retries.
+
+        :return: None.
+        :raises AssertionError: If normalized values or retry idempotency fail.
+        """
+        first_response = self.api_client.post(
+            self.bulk_url,
+            {
+                "records": [
+                    {
+                        "source_id": "  c-1  ",
+                        "first_name": "  Anna  ",
+                        "last_name": "  Korhonen  ",
+                        "email": "  ANNA@Example.com  ",
+                        "source_updated_at": 1736500000,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(
+            first_response.status_code,
+            200,
+        )
+        first_id = first_response.json()["results"][0]["id"]
+
+        # Stored row should hold trimmed strings and lowercase email.
+        stored = Client.objects.get(id=first_id)
+        self.assertEqual(
+            stored.source_id,
+            "c-1",
+        )
+        self.assertEqual(
+            stored.email,
+            "anna@example.com",
+        )
+
+        # Resending canonical lowercase values must match as already_existed.
+        second_response = self.api_client.post(
+            self.bulk_url,
+            {
+                "records": [
+                    {
+                        "source_id": "c-1",
+                        "first_name": "Anna",
+                        "last_name": "Korhonen",
+                        "email": "anna@example.com",
+                        "source_updated_at": 1736500000,
+                    }
+                ]
+            },
+            format="json",
+        )
+        second_result = second_response.json()["results"][0]
+        self.assertEqual(
+            second_result["status"],
+            "already_existed",
+        )
+        self.assertEqual(
+            second_result["id"],
+            first_id,
+        )
+
+    def test_bulk_clients_subsecond_float_timestamps(self):
+        """Ensure sub-second float timestamps compare accurately without integer truncation.
+
+        :return: None.
+        :raises AssertionError: If fractional timestamps are truncated or compared incorrectly.
+        """
+        self.api_client.post(
+            self.bulk_url,
+            {
+                "records": [
+                    {
+                        "source_id": "c-float",
+                        "first_name": "Anna",
+                        "last_name": "V1",
+                        "source_updated_at": 1736500000.25,
+                    }
+                ]
+            },
+            format="json",
+        )
+
+        # Fractional increment 0.75 > 0.25 must update the record.
+        newer_response = self.api_client.post(
+            self.bulk_url,
+            {
+                "records": [
+                    {
+                        "source_id": "c-float",
+                        "first_name": "Anna",
+                        "last_name": "V2",
+                        "source_updated_at": 1736500000.75,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(
+            newer_response.json()["results"][0]["status"],
+            "updated",
+        )
+
+        # Intermediate 0.5 < 0.75 must be rejected as stale_update.
+        stale_response = self.api_client.post(
+            self.bulk_url,
+            {
+                "records": [
+                    {
+                        "source_id": "c-float",
+                        "first_name": "Anna",
+                        "last_name": "V1_5",
+                        "source_updated_at": 1736500000.5,
+                    }
+                ]
+            },
+            format="json",
+        )
+        stale_result = stale_response.json()["results"][0]
+        self.assertEqual(
+            stale_result["status"],
+            "failed",
+        )
+        self.assertEqual(
+            stale_result["error"]["code"],
+            "stale_update",
+        )
