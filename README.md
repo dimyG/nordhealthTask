@@ -165,3 +165,14 @@ Patient record shape:
    - Different business fields (`T_in == T_stored`): keeps stored data untouched, returns `failed` (`conflict`) with same `id`.
 5. **Tests that prove it:** 30 automated tests across `imports/tests/` (`test_batches_and_validation.py`, `test_patients_and_clinics.py`, `test_idempotency_and_updates.py`, `test_concurrency.py`) run against a file-backed SQLite WAL database, covering validation, multi-clinic isolation, missing/cross-clinic owners, sequential/within-batch idempotency, timestamp conflict rules, `IntegrityError` recovery, 8-thread concurrent duplicate batches, and 5-thread concurrent mixed-timestamp races.
 
+# Part 2 - Written reply to the migration team
+1. "If that call fails, what does our tool get back?"
+The tool still gets 200 OK with created and the client's assigned Provet id. If the client is created you always
+receive 200 irrespective of whether the notification was sent successfully or not. The notification is sent asynchronously in a background job, so the client creation is decoupled from the notification delivery.
+2. "Will the notification be lost?"
+No (because the intent to send the notification is stored in the database in the same atomic transaction as the client).
+So it survives notification outages, dropped connections, and server crashes. A background worker retries it automatically until it succeeds, and parks permanently failing ones in a monitored dead-letter queue for manual review rather than dropping them.
+3. "What happens when we rerun the batch?"
+Nothing breaks, and no duplicate clients or duplicate notifications are created. 
+On rerun, the import service recognizes the client via (clinic_id, source_id), returns already_existed with the exact same Provet id, and does not queue a second notification. Meanwhile, the original notification continues on its own background track (already sent, or waiting for its next automatic retry).
+Importantly, the migration team never needs to rerun a batch just because a notification failed. If they rerun a batch for another reason, it stays completely safe.
