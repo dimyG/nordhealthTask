@@ -6,9 +6,12 @@ Standalone HTTP prototype built with Python, Django, Django REST Framework (DRF)
 
 ## Setup & Installation
 
-Create a virtual environment, install dependencies, and initialize the SQLite database:
+Clone the repo, create a virtual environment, install dependencies, and initialize the SQLite database:
 
 ```bash
+git clone https://github.com/dimyG/nordhealthTask.git
+cd nordhealthTask
+
 python -m venv .venv
 # Linux / macOS:
 source .venv/bin/activate
