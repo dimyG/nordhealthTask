@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "idempotent-bulk-import"
+version = "0.1.0"
+description = "Idempotent bulk import prototype service for Provet migration batches"
+requires-python = ">=3.12"
+dependencies = [
+    "django>=5.2",
+    "djangorestframework>=3.15",
+]
+
+[tool.setuptools.packages.find]
+include = ["config*", "imports*"]
