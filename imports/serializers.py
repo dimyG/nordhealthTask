@@ -161,6 +161,42 @@ class ClientRecordSerializer(serializers.Serializer):
         return cleaned.lower()
 
 
+class PatientRecordSerializer(serializers.Serializer):
+    """Per-record validator and normalizer for incoming patient (animal) records.
+
+    :return: None.
+    :raises None: Standard DRF Serializer subclass.
+    """
+
+    source_id = serializers.CharField(
+        max_length=255,
+        trim_whitespace=True,
+        allow_blank=False,
+    )
+    name = serializers.CharField(
+        max_length=255,
+        trim_whitespace=True,
+        allow_blank=False,
+    )
+    species = serializers.CharField(
+        max_length=100,
+        trim_whitespace=True,
+        allow_blank=False,
+    )
+    owner_source_id = serializers.CharField(
+        max_length=255,
+        trim_whitespace=True,
+        allow_blank=False,
+    )
+    date_of_birth = serializers.DateField(
+        input_formats=["%Y-%m-%d"],
+        required=False,
+        allow_null=True,
+        default=None,
+    )
+    source_updated_at = UnixTimestampField()
+
+
 class RecordErrorSerializer(serializers.Serializer):
     """Output serializer for per-record failure details (error code and message).
 

@@ -6,7 +6,7 @@ from unittest.mock import patch
 from django.test import TestCase
 from rest_framework.test import APIClient
 
-from imports.models import Client, Clinic
+from imports.models import Client, Clinic, Patient
 
 
 class ClientIdempotencyAndUpdateTests(TestCase):
@@ -505,6 +505,295 @@ class ClientIdempotencyAndUpdateTests(TestCase):
         self.assertEqual(
             response.status_code,
             200,
+        )
+        result = response.json()["results"][0]
+        self.assertEqual(
+            result["status"],
+            "already_existed",
+        )
+        self.assertEqual(
+            result["id"],
+            existing.id,
+        )
+
+
+class PatientIdempotencyAndUpdateTests(TestCase):
+    """Verify safe patient retries, within-batch duplicates, and timestamp conflict resolution.
+
+    :return: None.
+    :raises AssertionError: If any patient idempotency or timestamp rule fails.
+    """
+
+    def setUp(self):
+        """Create a clinic and owner client so patient tests can reference a valid owner.
+
+        :return: None.
+        :raises None: Standard test setup.
+        """
+        self.api_client = APIClient()
+        self.clinic = Clinic.objects.create(name="Kettu Vet Kuopio")
+        self.patients_url = f"/api/clinics/{self.clinic.id}/patients/bulk"
+        self.owner = Client.objects.create(
+            clinic=self.clinic,
+            source_id="c-1",
+            first_name="Anna",
+            last_name="Korhonen",
+            email=None,
+            source_updated_at=datetime.fromtimestamp(
+                1736500000,
+                timezone.utc,
+            ),
+        )
+
+    def test_sequential_and_within_batch_patient_idempotency(self):
+        """Ensure repeated and within-batch duplicate patients return already_existed with same ID.
+
+        :return: None.
+        :raises AssertionError: If patient duplicates are created or IDs differ.
+        """
+        res1 = self.api_client.post(
+            self.patients_url,
+            {
+                "records": [
+                    {
+                        "source_id": "p-1",
+                        "name": "Musti",
+                        "species": "dog",
+                        "date_of_birth": "2021-05-14",
+                        "owner_source_id": "c-1",
+                        "source_updated_at": 100,
+                    },
+                    {
+                        "source_id": "p-1",
+                        "name": "Musti",
+                        "species": "dog",
+                        "date_of_birth": "2021-05-14",
+                        "owner_source_id": "c-1",
+                        "source_updated_at": 100,
+                    },
+                ]
+            },
+            format="json",
+        )
+        items1 = res1.json()["results"]
+        self.assertEqual(
+            [item["status"] for item in items1],
+            ["created", "already_existed"],
+        )
+        self.assertEqual(
+            items1[0]["id"],
+            items1[1]["id"],
+        )
+
+        # Resend the same patient record in a subsequent batch.
+        res2 = self.api_client.post(
+            self.patients_url,
+            {
+                "records": [
+                    {
+                        "source_id": "p-1",
+                        "name": "Musti",
+                        "species": "dog",
+                        "date_of_birth": "2021-05-14",
+                        "owner_source_id": "c-1",
+                        "source_updated_at": 100,
+                    }
+                ]
+            },
+            format="json",
+        )
+        item2 = res2.json()["results"][0]
+        self.assertEqual(
+            item2["status"],
+            "already_existed",
+        )
+        self.assertEqual(
+            item2["id"],
+            items1[0]["id"],
+        )
+        self.assertEqual(
+            Patient.objects.count(),
+            1,
+        )
+
+    def test_patient_newer_update_stale_rejection_and_equal_conflict(self):
+        """Ensure patient updates, stale rejections, equal conflicts, and A->B->A monotonicity work.
+
+        :return: None.
+        :raises AssertionError: If any patient timestamp rule fails.
+        """
+        res1 = self.api_client.post(
+            self.patients_url,
+            {
+                "records": [
+                    {
+                        "source_id": "p-upd",
+                        "name": "Musti",
+                        "species": "dog",
+                        "owner_source_id": "c-1",
+                        "source_updated_at": 100,
+                    }
+                ]
+            },
+            format="json",
+        )
+        patient_id = res1.json()["results"][0]["id"]
+
+        # Newer timestamp updates name and preserves ID.
+        res_upd = self.api_client.post(
+            self.patients_url,
+            {
+                "records": [
+                    {
+                        "source_id": "p-upd",
+                        "name": "Musti Jr",
+                        "species": "dog",
+                        "owner_source_id": "c-1",
+                        "source_updated_at": 200,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(
+            res_upd.json()["results"][0]["status"],
+            "updated",
+        )
+        self.assertEqual(
+            res_upd.json()["results"][0]["id"],
+            patient_id,
+        )
+
+        # Older timestamp fails with stale_update and keeps Musti Jr.
+        res_stale = self.api_client.post(
+            self.patients_url,
+            {
+                "records": [
+                    {
+                        "source_id": "p-upd",
+                        "name": "Musti Old",
+                        "species": "dog",
+                        "owner_source_id": "c-1",
+                        "source_updated_at": 150,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(
+            res_stale.json()["results"][0]["error"]["code"],
+            "stale_update",
+        )
+
+        # Equal timestamp with different name fails with conflict.
+        res_conf = self.api_client.post(
+            self.patients_url,
+            {
+                "records": [
+                    {
+                        "source_id": "p-upd",
+                        "name": "Musti Conflict",
+                        "species": "dog",
+                        "owner_source_id": "c-1",
+                        "source_updated_at": 200,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(
+            res_conf.json()["results"][0]["error"]["code"],
+            "conflict",
+        )
+
+        # A -> B -> A revert monotonicity: identical fields at t=300 advance timestamp to 300.
+        res_adv = self.api_client.post(
+            self.patients_url,
+            {
+                "records": [
+                    {
+                        "source_id": "p-upd",
+                        "name": "Musti Jr",
+                        "species": "dog",
+                        "owner_source_id": "c-1",
+                        "source_updated_at": 300,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(
+            res_adv.json()["results"][0]["status"],
+            "already_existed",
+        )
+
+        # Delayed t=250 must now be rejected as stale_update.
+        res_delayed = self.api_client.post(
+            self.patients_url,
+            {
+                "records": [
+                    {
+                        "source_id": "p-upd",
+                        "name": "Musti Intermediate",
+                        "species": "dog",
+                        "owner_source_id": "c-1",
+                        "source_updated_at": 250,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(
+            res_delayed.json()["results"][0]["error"]["code"],
+            "stale_update",
+        )
+        self.assertEqual(
+            Patient.objects.get(id=patient_id).name,
+            "Musti Jr",
+        )
+
+    def test_patient_integrity_error_recovery_returns_winner_id(self):
+        """Ensure hitting DB UNIQUE IntegrityError on patient create recovers with winner ID.
+
+        :return: None.
+        :raises AssertionError: If patient IntegrityError recovery fails.
+        """
+        existing = Patient.objects.create(
+            clinic=self.clinic,
+            owner=self.owner,
+            source_id="p-race",
+            name="Musti",
+            species="dog",
+            date_of_birth=None,
+            source_updated_at=datetime.fromtimestamp(
+                1736500000,
+                timezone.utc,
+            ),
+        )
+
+        with patch(
+            "imports.services._find_patient",
+            side_effect=[None, existing],
+        ) as mock_find:
+            response = self.api_client.post(
+                self.patients_url,
+                {
+                    "records": [
+                        {
+                            "source_id": "p-race",
+                            "name": "Musti",
+                            "species": "dog",
+                            "owner_source_id": "c-1",
+                            "source_updated_at": 1736500000,
+                        }
+                    ]
+                },
+                format="json",
+            )
+
+        self.assertEqual(
+            mock_find.call_count,
+            2,
         )
         result = response.json()["results"][0]
         self.assertEqual(
