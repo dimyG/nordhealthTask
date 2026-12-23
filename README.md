@@ -35,6 +35,31 @@ python manage.py test
 
 ---
 
+## What We Would Do Next / Left Out
+- Abstract the client and patient specific methods in services.py into generic methods.
+- Add logging for each record's outcome and batch-level summary.
+- Add swagger UI for the API through drf-spectacular.
+
+---
+
+## How AI Tools Were Used
+- I used openCode agents and openRouter models (Gemini 4 Neon and Gemini 4 Hydrogen) through the obra/superpowers 
+skill set. I spent the majority of the time in the specification phase deciding on the design. When the spec was 
+ready a detailed plan was created by the agent, which was then implemented sequentially. A final fresh context 
+review was done at the end.
+
+---
+
+## Out-of-Scope Items (How We Would Approach Them)
+
+- **Owners arriving after their patients, or in the same request:** Split same-request payloads so owners commit 
+before dependent patients.
+- **Slowing down (throttling) the migration tool when overloaded:** Enforce DRF rate limiting returning 
+`429 Too Many Requests` with a `Retry-After`.
+- **Reporting progress across a run that takes days:** Persist a `MigrationRun` table that stores a run_id, batch_id, 
+with batch results.
+---
+
 ## Architecture & Data Schema
 
 - **Stack:** Python 3.12+ (tested on 3.14), Django, Django REST Framework (`DefaultRouter`, `ClinicViewSet`, built-in serializer validation and error handling), and SQLite.
@@ -140,26 +165,3 @@ Patient record shape:
    - Different business fields (`T_in == T_stored`): keeps stored data untouched, returns `failed` (`conflict`) with same `id`.
 5. **Tests that prove it:** 30 automated tests across `imports/tests/` (`test_batches_and_validation.py`, `test_patients_and_clinics.py`, `test_idempotency_and_updates.py`, `test_concurrency.py`) run against a file-backed SQLite WAL database, covering validation, multi-clinic isolation, missing/cross-clinic owners, sequential/within-batch idempotency, timestamp conflict rules, `IntegrityError` recovery, 8-thread concurrent duplicate batches, and 5-thread concurrent mixed-timestamp races.
 
----
-
-## Out-of-Scope Items (How We Would Approach Them)
-
-- **Owners arriving after their patients, or in the same request:** Allow an explicit two-phase staging/pending-link queue or split same-request payloads so owners commit before dependent patients, with a dead-letter report for unresolved `owner_source_id` references after batch completion.
-- **Slowing down (throttling) the migration tool when overloaded:** Enforce DRF rate limiting or adaptive concurrency limits returning `429 Too Many Requests` with a `Retry-After` header when DB queue depth or latency crosses a threshold.
-- **Reporting progress across a run that takes days:** Persist a `MigrationRun` and `MigrationBatch` checkpoint table keyed by `batch_id` so the migration tool tracks processed offsets, per-status counts, and resumable cursors.
-
----
-
-## What We Would Do Next / Left Out
-
-- **Production PostgreSQL deployment:** Switch `DATABASES` to PostgreSQL with connection pooling and add `.select_for_update()` on existing-row lookups inside `_run_client_transaction` and `_run_patient_transaction` for row-level locking under MVCC.
-- **Post-commit notifications (Part 2):** Persist a transactional outbox event inside the same transaction as `Client` creation and publish asynchronously via a background worker / RabbitMQ with retry and dead-letter handling.
-- **Auth, observability & batch performance:** Add API token authentication, structured logging/metrics per clinic/batch, and optional bulk prefetching if single-batch sizes grow into thousands of records.
-- **Part 2 written reply:** Left out here as requested (focusing on Part 1 code and tests).
-
----
-
-## How AI Tools Were Used
-
-- Used an AI coding assistant to brainstorm the architecture, explore trade-offs (DRF vs. plain Django, SQLite vs. PostgreSQL, broker vs. synchronous DB constraints), write the design spec and implementation plan, and generate boilerplate, implementation, and tests under TDD.
-- Human review and corrections guided key design choices: switching from conflict-rejection (Option A) to timestamp-guarded upserts (Option C) with mandatory UTC Unix `source_updated_at`, adding an explicit `Clinic` table and `(clinic_id, source_id)` uniqueness, removing redundant outer batch transactions in favor of per-record transactions, adding `updated_at` across all tables via `TimestampedModel`, adopting DRF built-ins, and verifying the `A -> B -> A` revert monotonicity and concurrent mixed-timestamp race cases.
